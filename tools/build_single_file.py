@@ -40,7 +40,7 @@ def build() -> Path:
         "_SOURCES = {",
     ]
     for name, content in sorted(sources.items()):
-        lines.append("    " + repr(name) + ": " + repr(content) + ",")
+        lines.append("    " + repr(name) + ": " + _embed(content) + ",")
     lines.extend(
         [
             "}",
@@ -112,6 +112,17 @@ def build() -> Path:
     )
     OUTPUT.write_text("\n".join(lines), encoding="utf-8")
     return OUTPUT
+
+
+def _embed(content: str) -> str:
+    """Render a readable multi-line source string without losing backslashes."""
+
+    content = content.replace("\r\n", "\n")
+    if "'''" not in content and not content.endswith("\\"):
+        return "r'''\n" + content + "\n'''"
+    if '"""' not in content and not content.endswith("\\"):
+        return 'r"""\n' + content + '\n"""'
+    return repr(content)
 
 
 if __name__ == "__main__":
