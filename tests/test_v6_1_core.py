@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ai_student.experiments.uniform_acceleration import (
     UniformAccelerationExperiment,
@@ -84,6 +85,40 @@ class V61CoreTests(unittest.TestCase):
         states = self.store.get_knowledge_states("s1")
         self.assertEqual(states[0].attempts, 1)
         self.assertGreater(states[0].forgetting_level, 0.0)
+
+    def test_failed_assessment_rolls_back_orphan_event(self):
+        self._prepare_student()
+        event, assessment = self._evidence()
+        with mock.patch.object(
+            self.store,
+            "record_assessment",
+            side_effect=RuntimeError("injected assessment failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                StateEngine(self.store).record_learning("s1", event, assessment)
+        self.assertEqual(self.store.query_events("s1"), [])
+        self.assertEqual(self.store.query_assessments("s1"), [])
+        self.assertEqual(self.store.query_snapshots("s1"), [])
+
+    def test_recompute_is_deterministic_and_does_not_double_count(self):
+        self._prepare_student()
+        event, assessment = self._evidence()
+        StateEngine(self.store).record_learning("s1", event, assessment)
+        engine = StateEngine(self.store)
+        first = engine.recompute_state(
+            "s1", at="2026-12-15T08:00:00Z", persist_snapshot=False
+        )
+        second = engine.recompute_state(
+            "s1", at="2026-12-15T08:00:00Z", persist_snapshot=False
+        )
+        self.assertEqual(first["state"], second["state"])
+        self.assertEqual(first["state"], second["state"])
+        self.assertEqual(first["replayed_events"], 1)
+        self.assertEqual(second["replayed_events"], 1)
+        self.assertEqual(
+            first["state"]["knowledge_state"]["k1"]["mastery"],
+            second["state"]["knowledge_state"]["k1"]["mastery"],
+        )
 
     def test_trajectory_can_reconstruct_and_compare(self):
         self._prepare_student()
@@ -180,8 +215,13 @@ class V61CoreTests(unittest.TestCase):
         self.assertEqual(len(students), 3)
         gains = {profile: item["metrics"]["mastery_gain"] for profile, item in students.items()}
         self.assertEqual(len(set(gains.values())), 3)
-        self.assertEqual(len(report["conclusion"]["different_blockers"]), 3)
+        self.assertTrue(report["conclusion"]["different_inferred_blockers"])
         self.assertTrue(report["conclusion"]["different_trajectories"])
+        for item in students.values():
+            self.assertEqual(item["data_origin"], "simulated")
+            self.assertIn("inferred_blockers", item)
+            self.assertIn("selected_actions", item)
+            self.assertIn("delayed_review", item)
         for item in students.values():
             self.assertEqual(
                 self.store.query_snapshots(item["student_id"])[-1].source,

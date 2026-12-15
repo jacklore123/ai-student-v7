@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -60,6 +61,9 @@ RUNTIME_ROOT = (
     else PROJECT_ROOT
 )
 DEFAULT_DATABASE_PATH = RUNTIME_ROOT / "数据" / "v6" / "typlore.db"
+_data_override = os.environ.get("TYPLORE_DATA_DIR")
+if _data_override:
+    DEFAULT_DATABASE_PATH = Path(_data_override) / "v6" / "typlore.db"
 SCHEMA_PATH = (
     Path(getattr(sys, "_MEIPASS")) / "ai_student" / "storage" / "schema.sql"
     if getattr(sys, "frozen", False)
@@ -154,6 +158,10 @@ class TyploreStore:
                     "database schema is newer than this program: "
                     + str(current)
                 )
+            if 0 < current < DATABASE_SCHEMA_VERSION:
+                backup = str(self.db_path) + ".pre_v" + str(current) + ".bak"
+                if not Path(backup).exists():
+                    self.connection.execute("VACUUM INTO ?", (backup,))
             self.connection.executescript(schema)
             self._apply_migrations(current)
             self.connection.execute(

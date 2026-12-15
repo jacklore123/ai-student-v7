@@ -12,12 +12,11 @@ from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
 
 from ai_student.student.models import normalize_data_origin
-from ai_student.services.state_engine import STATE_ENGINE_VERSION, StateEngine
+from ai_student.services.state_engine import StateEngine
 from ai_student.storage.database import TyploreStore
 from ai_student.trajectory.assessments import AssessmentRecord
 from ai_student.trajectory.events import (
     LearningEvent,
-    StateTransition,
     normalize_timestamp,
     utc_now,
 )
@@ -83,8 +82,6 @@ class LearningService:
             raise ValueError("confidence must be between 0 and 1")
         now = normalize_timestamp(timestamp or self.now_factory())
         engine = StateEngine(self.store, now_factory=self.now_factory)
-        engine.ensure_state(student_id, now)
-        before_state = engine.get_state(student_id).to_dict()
         if day_index is None:
             day_index = self.store.next_day_index(student_id)
         day_index = int(day_index)
@@ -104,8 +101,13 @@ class LearningService:
                 (subject + "\x1f" + topic).encode("utf-8")
             ).hexdigest()[:16]
             knowledge_id = "manual-" + digest
+            resolved_knowledge_id = knowledge_id
+        else:
+            resolved_knowledge_id = knowledge_id
+
+        def prepare_knowledge() -> None:
             self.store.upsert_knowledge_point(
-                knowledge_id=knowledge_id,
+                knowledge_id=resolved_knowledge_id,
                 subject=subject,
                 chapter=chapter,
                 name=topic,
@@ -141,7 +143,6 @@ class LearningService:
             data_origin=origin,
             recorded_at=self.now_factory(),
         )
-        self.store.write_learning_event(event)
         assessment = AssessmentRecord(
             student_id=student_id,
             knowledge_id=knowledge_id,
@@ -160,42 +161,27 @@ class LearningService:
             data_origin=origin,
             model_version=None,
         )
-        self.store.record_assessment(assessment, update_knowledge=True)
+        result = engine.record_learning(
+            student_id,
+            event,
+            assessment,
+            confidence=confidence if confidence is not None else 0.65,
+            prepare=prepare_knowledge,
+        )
         state = next(
             (
                 item
                 for item in self.store.get_knowledge_states(student_id)
-                if item.knowledge_id == knowledge_id
+                if item.knowledge_id == resolved_knowledge_id
             ),
             None,
         )
-        after_state = engine.build_state(student_id, now).to_dict()
-        transition = StateTransition(
-            student_id=student_id,
-            trigger_event_id=event.event_id,
-            before_state=before_state,
-            after_state=after_state,
-            evidence={
-                "assessment_id": assessment.assessment_id,
-                "event_id": event.event_id,
-                "source": origin,
-            },
-            update_method=STATE_ENGINE_VERSION,
-            model_version=STATE_ENGINE_VERSION,
-            confidence=float(
-                confidence
-                if confidence is not None
-                else 0.65
-            ),
-            timestamp=now,
-        )
-        snapshot = self.store.record_state_transition(transition)
         return {
             "event_id": event.event_id,
             "assessment_id": assessment.assessment_id,
-            "knowledge_id": knowledge_id,
+            "knowledge_id": resolved_knowledge_id,
             "knowledge_state": state.to_dict() if state else None,
             "data_origin": origin,
-            "transition_id": transition.transition_id,
-            "snapshot_id": snapshot.snapshot_id if snapshot else None,
+            "transition_id": result["transition_id"],
+            "snapshot_id": result["snapshot_id"],
         }

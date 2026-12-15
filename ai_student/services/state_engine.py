@@ -76,19 +76,43 @@ class StateEngine:
         self,
         student_id: str,
         timestamp: Optional[str] = None,
+        include_knowledge: bool = True,
     ) -> UnifiedStudentState:
         student = self.store.get_student(student_id)
         if student is None:
             raise ValueError("student does not exist: " + student_id)
         now = normalize_timestamp(timestamp or self.now_factory())
         metadata = dict(student.metadata or {})
-        knowledge = {
-            record.knowledge_id: knowledge_state_from_record(record)
-            for record in self.store.get_knowledge_states(student_id)
-        }
-        cognitive_raw = metadata.get("cognitive_state") or {}
-        learning_raw = metadata.get("learning_state") or {}
-        memory_raw = metadata.get("memory_state") or {}
+        current = self.store.get_current_state(student_id)
+        current_state = None
+        if current is not None and current.state:
+            try:
+                current_state = UnifiedStudentState.from_dict(current.state)
+            except (ValueError, TypeError):
+                current_state = None
+        knowledge = (
+            {
+                record.knowledge_id: knowledge_state_from_record(record)
+                for record in self.store.get_knowledge_states(student_id)
+            }
+            if include_knowledge
+            else {}
+        )
+        cognitive_raw = (
+            current_state.cognitive_state.to_dict()
+            if current_state is not None
+            else metadata.get("cognitive_state") or {}
+        )
+        learning_raw = (
+            current_state.learning_state.to_dict()
+            if current_state is not None
+            else metadata.get("learning_state") or {}
+        )
+        memory_raw = (
+            current_state.memory_state.to_dict()
+            if current_state is not None
+            else metadata.get("memory_state") or {}
+        )
         state = UnifiedStudentState(
             student_id=student_id,
             age=float(metadata.get("age", 6.0)),
@@ -119,14 +143,17 @@ class StateEngine:
         before_state: Optional[Dict[str, Any]] = None,
         confidence: Optional[float] = None,
         update_method: str = STATE_ENGINE_VERSION,
+        prepare: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         if event.student_id != student_id or assessment.student_id != student_id:
             raise ValueError("event, assessment and student_id must match")
         if assessment.event_id and assessment.event_id != event.event_id:
             raise ValueError("assessment.event_id must match its learning event")
-        self.ensure_state(student_id, event.timestamp)
-        before = before_state or self.get_state(student_id).to_dict()
         with self.store.atomic():
+            self.ensure_state(student_id, event.timestamp)
+            before = before_state or self.get_state(student_id).to_dict()
+            if prepare is not None:
+                prepare()
             self.store.write_learning_event(event)
             assessment = AssessmentRecord(
                 **{
@@ -137,6 +164,9 @@ class StateEngine:
             )
             self.store.record_assessment(assessment, update_knowledge=True)
             after = self.build_state(student_id, event.timestamp).to_dict()
+            after_unified = UnifiedStudentState.from_dict(after)
+            self._update_cognitive(after_unified, event, assessment)
+            after = after_unified.to_dict()
             transition = StateTransition(
                 student_id=student_id,
                 trigger_event_id=event.event_id,
@@ -169,6 +199,66 @@ class StateEngine:
             "after_state": after,
         }
 
+    def _update_cognitive(
+        self,
+        state: UnifiedStudentState,
+        event: LearningEvent,
+        assessment: AssessmentRecord,
+    ) -> None:
+        """Transparent, evidence-bound cognitive-state adjustment.
+
+        This is a deterministic rule model, not a real physiological
+        measurement.  Values keep the event's data origin and are only
+        written when evidence is available.
+        """
+
+        cognitive = state.cognitive_state
+        evidence = assessment.evidence if isinstance(assessment.evidence, dict) else {}
+        observation = event.observation if isinstance(event.observation, dict) else {}
+        outcome = assessment.outcome
+
+        attention_value = evidence.get("attention", observation.get("attention"))
+        if attention_value is not None:
+            cognitive.attention = max(0.0, min(1.0, float(attention_value)))
+        fatigue_value = evidence.get("fatigue", observation.get("fatigue"))
+        if fatigue_value is not None:
+            cognitive.fatigue = max(0.0, min(1.0, float(fatigue_value)))
+        motivation_value = evidence.get("motivation", observation.get("motivation"))
+        if motivation_value is not None:
+            cognitive.motivation = max(0.0, min(1.0, float(motivation_value)))
+        confusion_value = evidence.get("confusion", observation.get("confusion"))
+        if confusion_value is not None:
+            cognitive.confusion = max(0.0, min(1.0, float(confusion_value)))
+
+        duration = event.duration_seconds or 0.0
+        if fatigue_value is None:
+            cognitive.fatigue = max(
+                0.0, min(1.0, cognitive.fatigue + min(0.12, duration / 6000.0))
+            )
+        if confusion_value is None:
+            cognitive.confusion = max(
+                0.0,
+                min(
+                    1.0,
+                    cognitive.confusion + 0.10 if outcome == "incorrect"
+                    else cognitive.confusion - 0.08 if outcome == "correct"
+                    else cognitive.confusion,
+                ),
+            )
+        if motivation_value is None:
+            cognitive.motivation = max(
+                0.0,
+                min(
+                    1.0,
+                    cognitive.motivation + 0.04 if outcome == "correct"
+                    else cognitive.motivation - 0.03 if outcome == "incorrect"
+                    else cognitive.motivation,
+                ),
+            )
+        cognitive.source = assessment.data_origin
+        cognitive.timestamp = assessment.timestamp
+        cognitive.algorithm_version = STATE_ENGINE_VERSION
+
     def recompute_state(
         self,
         student_id: str,
@@ -188,14 +278,13 @@ class StateEngine:
             for event in self.store.query_events(student_id)
             if event.timestamp <= timestamp
         ]
+        events.sort(key=lambda event: (event.timestamp, event.event_id))
         assessments = {
             assessment.event_id: assessment
             for assessment in self.store.query_assessments(student_id)
             if assessment.event_id
         }
-        state = self.build_state(student_id, timestamp)
-        # Replay only knowledge evidence; cognitive/learning state still
-        # needs a recorded observation to be scientifically meaningful.
+        state = self._recompute_baseline(student_id, timestamp)
         for event in events:
             assessment = assessments.get(event.event_id)
             if assessment is None:
@@ -205,7 +294,13 @@ class StateEngine:
                 continue
             item = state.knowledge_state.get(event.knowledge_id)
             if item is None:
-                continue
+                item = KnowledgeState(
+                    concept_id=event.knowledge_id,
+                    name=event.knowledge_id,
+                    subject=event.subject,
+                    source="simulated",
+                )
+                state.knowledge_state[event.knowledge_id] = item
             alpha = 0.45
             item.mastery = max(0.0, min(1.0, item.mastery * (1 - alpha) + normalized * alpha))
             if assessment.understanding is not None:
@@ -238,7 +333,41 @@ class StateEngine:
             "replayed_assessments": sum(
                 1 for event in events if event.event_id in assessments
             ),
+            "algorithm_version": STATE_ENGINE_VERSION,
         }
+
+    def _recompute_baseline(
+        self,
+        student_id: str,
+        timestamp: str,
+    ) -> UnifiedStudentState:
+        snapshots = self.store.query_snapshots(student_id)
+        baseline = None
+        for snapshot in snapshots:
+            if snapshot.timestamp > timestamp:
+                continue
+            if snapshot.source in ("state_engine_initial", "state_engine_recompute"):
+                baseline = snapshot.state
+                break
+        if baseline is None:
+            for snapshot in snapshots:
+                if snapshot.timestamp <= timestamp:
+                    baseline = snapshot.state
+                    break
+        if baseline:
+            try:
+                state = UnifiedStudentState.from_dict(baseline)
+                state.knowledge_state = {
+                    key: KnowledgeState.from_dict(item)
+                    for key, item in state.knowledge_state.items()
+                }
+                state.updated_at = timestamp
+                return state.validate()
+            except (ValueError, TypeError):
+                pass
+        state = self.build_state(student_id, timestamp, include_knowledge=False)
+        state.updated_at = timestamp
+        return state
 
     def next_actions(self, student_id: str, limit: int = 5) -> List[Dict[str, Any]]:
         states = self.store.get_knowledge_states(student_id)

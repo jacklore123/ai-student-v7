@@ -1,12 +1,14 @@
 """Repeatable three-student experiment for 匀变速直线运动.
 
 The experiment proves only that different initial states produce different
-trajectories inside the simulator.  It does not prove real-world learning
-effectiveness.
+trajectories inside the simulator.  Blockers are inferred from observed
+assessment evidence, not read from a preset ``blocker_hint``.  All generated
+data are explicitly ``simulated``.
 """
 
 from __future__ import annotations
 
+import random
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
 from uuid import uuid4
@@ -14,7 +16,7 @@ from uuid import uuid4
 from ai_student.services.state_engine import StateEngine
 from ai_student.storage.database import TyploreStore
 from ai_student.trajectory.assessments import AssessmentRecord
-from ai_student.trajectory.events import LearningEvent, utc_now
+from ai_student.trajectory.events import LearningEvent
 
 
 SUBJECT = "物理"
@@ -53,7 +55,7 @@ STUDENTS = {
             "K-TRANSFER": 0.15,
         },
         "cognitive": {"attention": 0.82, "fatigue": 0.18, "motivation": 0.70},
-        "blocker_hint": "加速度方向理解弱",
+        "initial_hypothesis": "加速度方向理解弱",
     },
     "B": {
         "display_name": "学生B·公式推导弱",
@@ -64,7 +66,7 @@ STUDENTS = {
             "K-TRANSFER": 0.10,
         },
         "cognitive": {"attention": 0.75, "fatigue": 0.25, "motivation": 0.65},
-        "blocker_hint": "公式推导与计算弱",
+        "initial_hypothesis": "公式推导与计算弱",
     },
     "C": {
         "display_name": "学生C·图像分析弱",
@@ -75,41 +77,41 @@ STUDENTS = {
             "K-TRANSFER": 0.20,
         },
         "cognitive": {"attention": 0.70, "fatigue": 0.20, "motivation": 0.72},
-        "blocker_hint": "v-t图像读图弱",
+        "initial_hypothesis": "v-t图像读图弱",
     },
 }
 
 
 def _ts(day: int, hour: int = 8) -> str:
     base = datetime(2026, 9, 1, hour, 0, 0, tzinfo=timezone.utc)
-    value = base + timedelta(days=day)
-    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return (
+        (base + timedelta(days=day))
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
-def _outcome_for(knowledge_id: str, profile: str, step: int) -> str:
-    weak = {
-        "A": "K-ACC-CONCEPT",
-        "B": "K-FORMULA",
-        "C": "K-GRAPH",
-    }[profile]
-    if knowledge_id == weak and step < 3:
-        return "incorrect"
-    if step == 2 and knowledge_id in ("K-FORMULA", "K-GRAPH", "K-TRANSFER"):
-        return "partial"
-    return "correct"
+def _clamp(value: float) -> float:
+    return max(0.0, min(1.0, value))
 
 
 class UniformAccelerationExperiment:
+    """Fixed goal, different initial states, evidence-derived routes."""
+
     def __init__(self, store: TyploreStore, seed: int = 7) -> None:
         self.store = store
-        self.seed = seed
-        self.run_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + uuid4().hex[:6]
+        self.seed = int(seed)
+        self.run_id = (
+            datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            + "-"
+            + uuid4().hex[:6]
+        )
         self.engine = StateEngine(store)
 
     def student_id(self, profile: str) -> str:
         return "exp-" + profile + "-" + self.run_id
 
-    def _prepare_student(self, profile: str, day: int = 0) -> None:
+    def _prepare_student(self, profile: str) -> None:
         spec = STUDENTS[profile]
         student_id = self.student_id(profile)
         if self.store.get_student(student_id) is None:
@@ -123,19 +125,14 @@ class UniformAccelerationExperiment:
                         **spec["cognitive"],
                         "confusion": 0.35,
                         "source": "simulated",
-                        "algorithm_version": "experiment-profile/1",
+                        "algorithm_version": "experiment-profile/2",
                     },
                     "memory_state": {
-                        "known_blockers": [
-                            {
-                                "text": spec["blocker_hint"],
-                                "source": "simulated",
-                            }
-                        ]
+                        "initial_hypothesis": spec["initial_hypothesis"],
                     },
                     "data_origin": "simulated",
                 },
-                timestamp=_ts(day),
+                timestamp=_ts(0),
             )
         for knowledge_id, point in KNOWLEDGE_POINTS.items():
             self.store.upsert_knowledge_point(
@@ -147,7 +144,7 @@ class UniformAccelerationExperiment:
                 difficulty=point["difficulty"],
                 prerequisites=point["prerequisites"],
                 data_origin="simulated",
-                timestamp=_ts(day),
+                timestamp=_ts(0),
             )
             self.store.seed_knowledge_state(
                 student_id=student_id,
@@ -155,12 +152,23 @@ class UniformAccelerationExperiment:
                 mastery=spec["initial"][knowledge_id],
                 confidence=0.65,
                 data_origin="simulated",
-                timestamp=_ts(day),
+                timestamp=_ts(0),
                 understanding=spec["initial"][knowledge_id] * 0.8,
                 application=spec["initial"][knowledge_id] * 0.6,
                 transfer=spec["initial"][knowledge_id] * 0.4,
             )
-        self.engine.ensure_state(student_id, _ts(day))
+        self.engine.ensure_state(student_id, _ts(0))
+
+    def _outcome(self, rng: random.Random, profile: str, knowledge_id: str, step: int) -> str:
+        initial = STUDENTS[profile]["initial"][knowledge_id]
+        difficulty = KNOWLEDGE_POINTS[knowledge_id]["difficulty"]
+        practice_effect = min(0.20, step * 0.025)
+        chance = _clamp(initial + 0.35 - difficulty * 0.35 + practice_effect)
+        if rng.random() < chance:
+            return "correct"
+        if rng.random() < 0.25:
+            return "partial"
+        return "incorrect"
 
     def _practice(
         self,
@@ -169,11 +177,23 @@ class UniformAccelerationExperiment:
         day: int,
         step: int,
         action: str,
+        rng: random.Random,
+        delayed: bool = False,
     ) -> Dict[str, Any]:
         student_id = self.student_id(profile)
         point = KNOWLEDGE_POINTS[knowledge_id]
-        outcome = _outcome_for(knowledge_id, profile, step)
+        outcome = self._outcome(rng, profile, knowledge_id, step)
         score = {"correct": 1.0, "partial": 0.5, "incorrect": 0.0}[outcome]
+        evidence = {
+            "profile": profile,
+            "step": step,
+            "delayed": delayed,
+            "difficulty": point["difficulty"],
+            "understanding": 0.2 + 0.8 * score,
+            "application": 0.1 + 0.8 * score,
+            "transfer": 0.0 if step < 2 else 0.1 + 0.6 * score,
+            "error_type": "concept" if outcome == "incorrect" else "",
+        }
         event = LearningEvent(
             student_id=student_id,
             timestamp=_ts(day),
@@ -188,12 +208,9 @@ class UniformAccelerationExperiment:
                 "step": step,
                 "seed": self.seed,
                 "question": point["name"] + "·模拟题",
+                "delayed": delayed,
             },
-            observation={
-                "outcome": outcome,
-                "profile": profile,
-                "blocker": STUDENTS[profile]["blocker_hint"],
-            },
+            observation={"outcome": outcome},
             evidence_source="uniform_acceleration_experiment",
             data_origin="simulated",
             duration_seconds=20.0,
@@ -206,37 +223,80 @@ class UniformAccelerationExperiment:
             outcome=outcome,
             score=score,
             max_score=1.0,
-            evidence={
-                "profile": profile,
-                "step": step,
-                "difficulty": point["difficulty"],
-                "understanding": 0.25 + 0.75 * score,
-                "application": 0.20 + 0.75 * score,
-                "transfer": 0.10 + 0.60 * score if step >= 2 else 0.0,
-                "blocker": STUDENTS[profile]["blocker_hint"],
-            },
+            evidence=evidence,
             data_origin="simulated",
-            model_version="experiment-rules/1",
+            model_version="experiment-rules/2",
             correctness=outcome == "correct",
-            understanding=0.25 + 0.75 * score,
-            application=0.20 + 0.75 * score,
-            transfer=0.10 + 0.60 * score if step >= 2 else 0.0,
+            understanding=evidence["understanding"],
+            application=evidence["application"],
+            transfer=evidence["transfer"],
             difficulty=point["difficulty"],
             hints_used=1 if outcome == "incorrect" else 0,
             attempts=1,
         )
-        return self.engine.record_learning(
+        result = self.engine.record_learning(
             student_id,
             event,
             assessment,
             confidence=0.9,
-            update_method="experiment-fixed-sequence",
+            update_method="experiment-evidence-route/2",
         )
+        return {**result, "outcome": outcome, "knowledge_id": knowledge_id}
+
+    def _infer_blockers(
+        self,
+        student_id: str,
+        practices: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        errors: Dict[str, List[str]] = {}
+        for item in practices:
+            if item["outcome"] in ("incorrect", "partial"):
+                errors.setdefault(item["knowledge_id"], []).append(item["outcome"])
+        ranked = sorted(
+            errors.items(),
+            key=lambda pair: (-len(pair[1]), pair[0]),
+        )
+        blockers = []
+        for knowledge_id, outcomes in ranked[:2]:
+            point = KNOWLEDGE_POINTS[knowledge_id]
+            blockers.append(
+                {
+                    "knowledge_id": knowledge_id,
+                    "name": point["name"],
+                    "observed_errors": len(outcomes),
+                    "error_outcomes": outcomes,
+                    "inference": "由模拟答题证据识别出的薄弱知识点",
+                    "data_origin": "simulated",
+                }
+            )
+        return blockers
+
+    def _choose_actions(
+        self,
+        blockers: List[Dict[str, Any]],
+        rng: random.Random,
+    ) -> List[Dict[str, Any]]:
+        actions: List[Dict[str, Any]] = []
+        if not blockers:
+            return [{"action": "推进新知", "target": "下一知识点", "reason": "无薄弱点"}]
+        for index, blocker in enumerate(blockers):
+            kind = ("专项重学", "变式练习", "迁移练习")[index % 3]
+            actions.append(
+                {
+                    "action": kind,
+                    "target": blocker["knowledge_id"],
+                    "name": blocker["name"],
+                    "reason": "薄弱点 " + blocker["name"],
+                }
+            )
+        rng.shuffle(actions)
+        return actions
 
     def run(self) -> Dict[str, Any]:
         for profile in STUDENTS:
             self._prepare_student(profile)
-        sequence = [
+
+        base_sequence = [
             ("K-ACC-CONCEPT", 1, "概念学习"),
             ("K-FORMULA", 2, "公式推导"),
             ("K-GRAPH", 3, "图像分析"),
@@ -245,69 +305,116 @@ class UniformAccelerationExperiment:
             ("K-TRANSFER", 6, "追及相遇"),
         ]
         per_student: Dict[str, Any] = {}
-        for profile in STUDENTS:
-            steps = []
-            for index, (knowledge_id, day, action) in enumerate(sequence, start=1):
-                steps.append(self._practice(profile, knowledge_id, day, index, action))
-            # Delayed review / retention probe.
-            final_day = 13
-            review = self._practice(profile, "K-TRANSFER", final_day, 7, "延迟复测")
-            states = self.store.get_knowledge_states(self.student_id(profile))
-            mastery = {
+        for profile_index, profile in enumerate(STUDENTS):
+            student_id = self.student_id(profile)
+            rng = random.Random(self.seed * 1000 + profile_index)
+            practices: List[Dict[str, Any]] = []
+            for index, (knowledge_id, day, action) in enumerate(base_sequence, start=1):
+                practices.append(
+                    self._practice(profile, knowledge_id, day, index, action, rng)
+                )
+
+            blockers = self._infer_blockers(student_id, practices)
+            selected_actions = self._choose_actions(blockers, random.Random(self.seed + profile_index))
+
+            delayed_day = 13
+            before_delay = next(
+                item
+                for item in practices
+                if item["knowledge_id"] == "K-TRANSFER"
+            )["after_state"]["knowledge_state"]["K-TRANSFER"]["mastery"]
+            delayed = self._practice(
+                profile,
+                "K-TRANSFER",
+                delayed_day,
+                7,
+                "延迟复测",
+                rng,
+                delayed=True,
+            )
+            after_delay = delayed["after_state"]["knowledge_state"]["K-TRANSFER"]["mastery"]
+            states = self.store.get_knowledge_states(student_id)
+            final_mastery = {
                 state.knowledge_id: state.mastery for state in states
             }
             initial = STUDENTS[profile]["initial"]
-            metrics = {
-                "initial_mastery": sum(initial.values()) / len(initial),
-                "final_mastery": sum(mastery.values()) / max(1, len(mastery)),
-                "transfer_mastery": mastery.get("K-TRANSFER", 0.0),
-                "retention_after_delay": review["after_state"]["knowledge_state"][
-                    "K-TRANSFER"
-                ]["mastery"],
-                "correct_rate": sum(
-                    1
-                    for item in steps + [review]
-                    if item["after_state"]["knowledge_state"].get(
-                        "K-TRANSFER", {}
-                    ).get("mastery", 0)
-                    >= 0.5
-                )
-                / float(len(steps) + 1),
-                "blocker": STUDENTS[profile]["blocker_hint"],
-            }
-            metrics["mastery_gain"] = round(
-                metrics["final_mastery"] - metrics["initial_mastery"], 4
-            )
-            trajectory = [
-                item["after_state"]["knowledge_state"][knowledge_id]["mastery"]
-                for item, (knowledge_id, _day, _action) in zip(steps, sequence)
+            observed_errors = [
+                {
+                    "knowledge_id": item["knowledge_id"],
+                    "outcome": item["outcome"],
+                    "timestamp": item["after_state"].get("updated_at"),
+                }
+                for item in practices
+                if item["outcome"] in ("incorrect", "partial")
             ]
+            correct_count = sum(
+                1 for item in practices + [delayed] if item["outcome"] == "correct"
+            )
+            answered = len(practices) + 1
             per_student[profile] = {
-                "student_id": self.student_id(profile),
+                "student_id": student_id,
                 "display_name": STUDENTS[profile]["display_name"],
-                "metrics": metrics,
-                "transitions": [item["transition_id"] for item in steps],
-                "trajectory": trajectory,
+                "initial_state": {
+                    "knowledge": initial,
+                    "cognitive": STUDENTS[profile]["cognitive"],
+                    "data_origin": "simulated",
+                },
+                "observed_errors": observed_errors,
+                "inferred_blockers": blockers,
+                "initial_hypothesis": STUDENTS[profile]["initial_hypothesis"],
+                "selected_actions": selected_actions,
+                "state_changes": {
+                    "initial_mastery": sum(initial.values()) / len(initial),
+                    "final_mastery": sum(final_mastery.values()) / len(final_mastery),
+                    "transfer_before_delay": before_delay,
+                    "transfer_after_delay": after_delay,
+                },
+                "delayed_review": {
+                    "before": before_delay,
+                    "after": after_delay,
+                    "retention_ratio": after_delay / max(1e-9, before_delay),
+                },
+                "metrics": {
+                    "correct_rate": correct_count / float(answered),
+                    "mastery_gain": round(
+                        sum(final_mastery.values()) / len(final_mastery)
+                        - sum(initial.values()) / len(initial),
+                        4,
+                    ),
+                },
+                "trajectory": [
+                    item["after_state"]["knowledge_state"][knowledge_id]["mastery"]
+                    for item, (knowledge_id, _day, _action) in zip(
+                        practices, base_sequence
+                    )
+                ],
+                "data_origin": "simulated",
             }
+
         return {
-            "experiment": "匀变速直线运动三学生对照",
+            "experiment": "匀变速直线运动三学生证据驱动对照",
             "run_id": self.run_id,
             "seed": self.seed,
             "data_origin": "simulated",
             "students": per_student,
             "conclusion": {
                 "different_initial_states": True,
-                "different_blockers": list(
-                    {item["metrics"]["blocker"] for item in per_student.values()}
+                "different_inferred_blockers": (
+                    len(
+                        {
+                            tuple(
+                                blocker["knowledge_id"]
+                                for blocker in item["inferred_blockers"]
+                            )
+                            for item in per_student.values()
+                        }
+                    )
+                    > 1
                 ),
                 "different_trajectories": (
                     len(
                         {
-                            tuple(
-                                round(v, 4)
-                                for v in item["metrics"].values()
-                                if isinstance(v, (int, float))
-                            )
+                            tuple(round(value, 4) for value in item["trajectory"])
                             for item in per_student.values()
                         }
                     )
