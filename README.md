@@ -1,4 +1,10 @@
-# AI学生 · 教育预测引擎 v5（AI STUDENT）
+# Typlore · AI 学生 v7
+
+> **V7 已基于 V6.1 核心重构**：统一 StudentState、学习事件与评估、状态引擎、
+> 长期轨迹、数据库 v3 迁移、多模态仿真数据输入、统一内容输入和三学生实验。
+> 启动 `ai学生v7.py`，或直接运行桌面上的 `ai学生v7.exe`。
+> 请先阅读 [README_V7.md](README_V7.md)、[V6.1 实施报告](docs/V6_1_IMPLEMENTATION_REPORT.md)
+> 和 [V6.1 路线图](docs/V6_1_ROADMAP.md)。本文档后续内容保留为 V5 兼容内核说明。
 
 > **Typlore V6.0 认知智能版已发布**：新增 SQLite 证据底座、V5 影子同步、学情分析与可选 AI 导师；
 > V5 原有界面与学习引擎全部保留。请优先阅读 [README_V6.md](README_V6.md) 和
