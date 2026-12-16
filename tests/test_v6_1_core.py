@@ -10,6 +10,7 @@ from ai_student.experiments.uniform_acceleration import (
 from ai_student.importers.content_input import ContentIngestor
 from ai_student.importers.multimodal import MultimodalDatasetImporter
 from ai_student.services.state_engine import StateEngine
+from ai_student.services.planner import LearningPlanner
 from ai_student.services.trajectory import TrajectoryService
 from ai_student.storage.database import TyploreStore
 from ai_student.trajectory.assessments import AssessmentRecord
@@ -119,6 +120,31 @@ class V61CoreTests(unittest.TestCase):
             first["state"]["knowledge_state"]["k1"]["mastery"],
             second["state"]["knowledge_state"]["k1"]["mastery"],
         )
+
+    def test_recompute_with_seeded_initial_state_starts_empty(self):
+        self._prepare_student()
+        self.store.seed_knowledge_state(
+            "s1", "k1", mastery=0.4, data_origin="simulated"
+        )
+        event, assessment = self._evidence()
+        StateEngine(self.store).record_learning("s1", event, assessment)
+        result = StateEngine(self.store).recompute_state(
+            "s1", at="2026-12-15T08:00:00Z", persist_snapshot=False
+        )
+        # One incorrect assessment from empty baseline: mastery = 0.
+        self.assertEqual(result["state"]["knowledge_state"]["k1"]["mastery"], 0.0)
+
+    def test_learning_planner_returns_explainable_actions(self):
+        self._prepare_student()
+        self.store.seed_knowledge_state(
+            "s1", "k1", mastery=0.3, data_origin="simulated"
+        )
+        actions = LearningPlanner(self.store).plan("s1")
+        self.assertTrue(actions)
+        self.assertIn("action", actions[0])
+        self.assertIn("expected_effect", actions[0])
+        self.assertIn("evaluation", actions[0])
+        self.assertIn("update_basis", actions[0])
 
     def test_trajectory_can_reconstruct_and_compare(self):
         self._prepare_student()

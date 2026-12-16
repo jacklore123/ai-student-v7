@@ -296,7 +296,15 @@ class UniformAccelerationExperiment:
         for profile in STUDENTS:
             self._prepare_student(profile)
 
-        base_sequence = [
+        return self.run_strategy("rule")
+
+    def run_strategy(self, strategy: str = "rule") -> Dict[str, Any]:
+        if strategy not in ("fixed", "random", "rule", "search"):
+            raise ValueError("unsupported strategy: " + strategy)
+        for profile in STUDENTS:
+            self._prepare_student(profile)
+
+        fixed_sequence = [
             ("K-ACC-CONCEPT", 1, "概念学习"),
             ("K-FORMULA", 2, "公式推导"),
             ("K-GRAPH", 3, "图像分析"),
@@ -308,6 +316,7 @@ class UniformAccelerationExperiment:
         for profile_index, profile in enumerate(STUDENTS):
             student_id = self.student_id(profile)
             rng = random.Random(self.seed * 1000 + profile_index)
+            base_sequence = self._sequence_for(strategy, profile, rng, fixed_sequence)
             practices: List[Dict[str, Any]] = []
             for index, (knowledge_id, day, action) in enumerate(base_sequence, start=1):
                 practices.append(
@@ -395,6 +404,7 @@ class UniformAccelerationExperiment:
             "experiment": "匀变速直线运动三学生证据驱动对照",
             "run_id": self.run_id,
             "seed": self.seed,
+            "strategy": strategy,
             "data_origin": "simulated",
             "students": per_student,
             "conclusion": {
@@ -422,4 +432,57 @@ class UniformAccelerationExperiment:
                 ),
                 "limitation": "模拟环境内有效，不等同真实学生学习效果",
             },
+        }
+
+    def _sequence_for(
+        self,
+        strategy: str,
+        profile: str,
+        rng: random.Random,
+        fixed_sequence: List[Tuple[str, int, str]],
+    ) -> List[Tuple[str, int, str]]:
+        if strategy == "fixed":
+            return list(fixed_sequence)
+        if strategy == "random":
+            shuffled = list(fixed_sequence)
+            rng.shuffle(shuffled)
+            return shuffled
+        if strategy == "search":
+            ordered = sorted(
+                fixed_sequence,
+                key=lambda item: (
+                    KNOWLEDGE_POINTS[item[0]]["difficulty"],
+                    item[1],
+                ),
+            )
+            return ordered
+        # Rule: start from the weakest initial knowledge and keep fixed days.
+        ordered = sorted(
+            fixed_sequence,
+            key=lambda item: STUDENTS[profile]["initial"][item[0]],
+        )
+        return ordered
+
+    def compare_strategies(self) -> Dict[str, Any]:
+        strategies = ("fixed", "random", "rule", "search")
+        rows = []
+        for strategy in strategies:
+            experiment = UniformAccelerationExperiment(self.store, seed=self.seed)
+            report = experiment.run_strategy(strategy)
+            for profile, item in report["students"].items():
+                rows.append(
+                    {
+                        "strategy": strategy,
+                        "profile": profile,
+                        "correct_rate": item["metrics"]["correct_rate"],
+                        "mastery_gain": item["metrics"]["mastery_gain"],
+                        "retention_ratio": item["delayed_review"]["retention_ratio"],
+                    }
+                )
+        return {
+            "run_id": self.run_id,
+            "seed": self.seed,
+            "strategies": list(strategies),
+            "rows": rows,
+            "data_origin": "simulated",
         }

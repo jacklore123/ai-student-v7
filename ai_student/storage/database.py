@@ -545,11 +545,11 @@ class TyploreStore:
         transition: StateTransition,
         create_snapshot: bool = True,
     ) -> Optional[StateSnapshot]:
-        self._require_student(transition.student_id)
-        current = self.get_current_state(transition.student_id)
-        if current is not None and _json(current.state) != _json(transition.before_state):
-            raise ValueError("before_state does not match the current student state")
         with self.atomic():
+            self._require_student(transition.student_id)
+            current = self.get_current_state(transition.student_id)
+            if current is not None and _json(current.state) != _json(transition.before_state):
+                raise ValueError("before_state does not match the current student state")
             trigger = self.connection.execute(
                 "SELECT student_id FROM learning_events WHERE event_id = ?",
                 (transition.trigger_event_id,),
@@ -1213,6 +1213,36 @@ class TyploreStore:
                     row["forgetting_level"] if "forgetting_level" in row.keys() else 0.0
                 ),
             )
+            for row in rows
+        ]
+
+    def list_knowledge_points(
+        self,
+        subject: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if subject:
+            clauses.append("subject = ?")
+            params.append(subject)
+        sql = "SELECT * FROM knowledge_points"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY subject, knowledge_id"
+        with self._lock:
+            rows = self.connection.execute(sql, params).fetchall()
+        return [
+            {
+                "knowledge_id": row["knowledge_id"],
+                "subject": row["subject"],
+                "chapter": row["chapter"],
+                "name": row["name"],
+                "description": row["description"],
+                "difficulty": float(row["difficulty"]),
+                "prerequisites": _load_json(row["prerequisites_json"]),
+                "metadata": _load_json(row["metadata_json"]),
+                "data_origin": row["data_origin"],
+            }
             for row in rows
         ]
 

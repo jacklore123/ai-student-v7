@@ -357,10 +357,10 @@ class StateEngine:
         if baseline:
             try:
                 state = UnifiedStudentState.from_dict(baseline)
-                state.knowledge_state = {
-                    key: KnowledgeState.from_dict(item)
-                    for key, item in state.knowledge_state.items()
-                }
+                # Historical replay must start from a knowledge-empty state.
+                # Initial snapshots may include a seeded projection that would
+                # otherwise be double-counted when evidence is replayed.
+                state.knowledge_state = {}
                 state.updated_at = timestamp
                 return state.validate()
             except (ValueError, TypeError):

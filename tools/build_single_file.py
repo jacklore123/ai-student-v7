@@ -6,11 +6,16 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "ai学生v7_单文件.py"
+OUTPUT = ROOT / "ai学生V8_单文件.py"
 
 
 def _relative_files() -> list[str]:
-    files: list[str] = ["ai学生v7.py", "ai_student_legacy.py", "ai_student_v5.py"]
+    files: list[str] = [
+        "ai学生V8.py",
+        "ai学生v7.py",
+        "ai_student_legacy.py",
+        "ai_student_v5.py",
+    ]
     for folder in ("ai_student", "ai_student_v5"):
         for path in sorted((ROOT / folder).rglob("*.py")):
             if "__pycache__" not in path.parts:
@@ -56,7 +61,7 @@ def build() -> Path:
             "",
             "def _is_project(path: _Path) -> bool:",
             "    return (",
-            "        (path / 'ai学生v7.py').is_file()",
+            "        (path / 'ai学生V8.py').is_file()",
             "        and (path / 'ai_student_legacy.py').is_file()",
             "        and (path / 'ai_student').is_dir()",
             "    )",
@@ -102,7 +107,7 @@ def build() -> Path:
             "    _os.environ.setdefault('TYPLORE_DATA_DIR', str(here / 'TyploreV7_数据'))",
             "    root = _project_root()",
             "    _sys.path.insert(0, str(root))",
-            "    _runpy.run_path(str(root / 'ai学生v7.py'), run_name='__main__')",
+            "    _runpy.run_path(str(root / 'ai学生V8.py'), run_name='__main__')",
             "",
             "",
             "if __name__ == '__main__':",
